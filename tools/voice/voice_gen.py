@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 r"""球球大冒險配音：一個聲音（群組）的台詞併成一次 Gemini 請求，存整批原檔。
 
-改寫自 E:\AI\voice-clone-v2\audio_gemini.py（原檔不動）：同一個模型、同一種讀金鑰方式、同一套卡住限時與額度判斷；
+改寫自 E:\AI\voice-clone-v2\audio_gemini.py（原檔不動）：同一個模型、同一種讀金鑰方式、同一套卡住限時；
 差別是用內建聲音＋風格提示（speech_metadata style），而且每一次真的送出的請求都記在 public/voice/requests_log.json
-（只記時間、群組、字數、結果，不記金鑰），總數到 30 次就拒絕再送（2026-09-27 使用者裁定）。
+（只記時間、群組、字數、結果，不記金鑰），總數到 CAP（30）次就拒絕再送（以程式裡的 CAP 為準）。
+撞牆規則（手冊〈06_影音工廠\聲音複製配音.md〉第 5 節）：等 5 分鐘只再試同一個請求一次，又撞就停下來等使用者說可以；
+不探測額度；403、每日額度、預付額度用完連重試都不做。
 
 用法（Gemini 的 venv）：
   E:\AI\gemini-tts-eval\venv\Scripts\python.exe tools\voice\voice_gen.py --group announcer [--ids a,b,c] [--try 1]
@@ -87,29 +89,36 @@ def with_deadline(fn, secs):
     return box["r"]
 
 
-def daily_quota_hit():
-    """同 audio_gemini.py：卡住時改用舊入口問一次額度（這一問本身也算一次請求，照樣記帳）。"""
-    if used() >= CAP:
-        return False
-    code = ("import sys\nfrom google import genai\nc = genai.Client()\n"
-            "c.models.generate_content(model=sys.argv[1], contents='好。', "
-            "config={'response_modalities': ['AUDIO'], 'speech_config': {'voice_config': "
-            "{'prebuilt_voice_config': {'voice_name': 'Kore'}}}})")
-    try:
-        r = subprocess.run([sys.executable, "-c", code, MODEL], env={**os.environ, "GEMINI_API_KEY": API_KEY},
-                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
-    except subprocess.TimeoutExpired:
-        log_request("quota_probe", 2, "timeout")
-        return False
-    hit = bool(re.search(r"per.?day", r.stderr, re.I))
-    log_request("quota_probe", 2, "daily_quota" if hit else ("ok" if r.returncode == 0 else r.stderr[-80:]))
-    return hit
-
-
 content = {"type": "text", "text": text, "annotations": [{"type": "speech_metadata", "style": G["style"]}]}
 print(f"{a.group}（{G['name']}／{G['voice']}）{len(lines)} 句、{len(text)} 字；已用 {used()}/{CAP} 次請求")
 print(text)
-for attempt in range(3):
+# ---- 撞牆閘門（2026-10-10 使用者規則：等 5 分鐘只再試一次，又撞就停著等使用者；閘門檔格式同 audio_gemini.py）----
+WALL = Path(os.environ.get("USERPROFILE", str(Path.home()))) / ".api_wall" / "gemini.json"
+WALL_PAT = re.compile(r"429|RESOURCE_EXHAUSTED|403|PERMISSION_DENIED|per.?day|500|503|UNAVAILABLE", re.I)
+NO_RETRY_PAT = re.compile(r"403|PERMISSION_DENIED|per.?day", re.I)  # 專案被限制、每日額度用完：連那一次重試都不做
+WALL_WAIT = 300  # 秒
+
+
+def wall_check():
+    try:
+        st = json.loads(WALL.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if float(st.get("blocked_until", 0)) > time.time():
+        if st.get("wait_for_user") or st.get("strikes") is None:
+            sys.exit(f"Gemini 撞牆停著，等使用者說可以；這次不送任何請求（使用者說可以才把 {WALL} 改名保留）")
+        sys.exit(f"Gemini 撞牆暫停中，到 {time.strftime('%m-%d %H:%M', time.localtime(st['blocked_until']))} 才准再試")
+
+
+def wall_hit(msg, strikes):
+    WALL.parent.mkdir(parents=True, exist_ok=True)
+    WALL.write_text(json.dumps({"strikes": strikes, "wait_for_user": True, "blocked_until": time.time() + 100 * 365 * 86400,
+                                "at": time.strftime("%Y-%m-%d %H:%M"), "reason": "voice_gen: " + (msg or "timeout")[:180]},
+                               ensure_ascii=False), encoding="utf-8")
+
+
+wall_check()
+for attempt in range(2):  # 2026-10-10：最多試 2 次（等 5 分鐘重試 1 次）
     if used() >= CAP:
         sys.exit(f"已用滿 {CAP} 次請求，停止")
     try:
@@ -133,22 +142,21 @@ for attempt in range(3):
         msg = str(e)
         if isinstance(e, TimeoutError):
             log_request("tts", len(text), "timeout")
-            if daily_quota_hit():
-                sys.exit("今天的額度用完了（每天 100 次，約台灣早上 8 點重置）")
-            client = genai.Client(api_key=API_KEY)
         else:
             log_request("tts", len(text), "error " + re.sub(r"\s+", " ", msg)[:120])
         if "402" in msg or "prepayment credits are depleted" in msg:
             sys.exit("Gemini 預付額度用完了")
-        if re.search(r"per.?day", msg, re.I):
-            sys.exit(f"今天的額度用完了：{msg[:160]}")
-        if isinstance(e, TimeoutError) or any(c in msg for c in ("429", "500", "503", "RESOURCE_EXHAUSTED")):
-            print(f"暫時錯誤，{20 * (attempt + 1)} 秒後重試：{msg[:160]}")
-            time.sleep(20 * (attempt + 1))
-            continue
+        if isinstance(e, TimeoutError) or WALL_PAT.search(msg):
+            if attempt == 0 and not NO_RETRY_PAT.search(msg):
+                print(f"撞牆，等 5 分鐘只再試一次（不探測額度）：{msg[:160]}")
+                client = genai.Client(api_key=API_KEY)
+                time.sleep(WALL_WAIT)
+                continue
+            wall_hit(msg, attempt + 1)
+            sys.exit(f"撞牆，停下來等使用者說可以（{WALL}）：{msg[:160]}")
         sys.exit(f"失敗：{msg[:300]}")
 else:
-    sys.exit("重試三次仍失敗")
+    sys.exit("重試一次仍失敗")
 
 job = {"group": a.group, "lang": G["lang"], "split": G["split"], "wav": str(raw),
        "lines": [{"id": l["id"], "tts": l["tts"]} for l in lines],
