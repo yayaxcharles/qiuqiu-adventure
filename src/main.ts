@@ -122,6 +122,7 @@ async function main(): Promise<void> {
    * 現在每格一定都有推、而且推的量跟時間成正比。
    */
   const MAX_STEP = 1 / 120;
+  const home = document.getElementById('home');   // 回球球宇宙的連結：只在標題畫面出現
   let last = performance.now();
   let prevWork = 0, prevUpd = 0, prevDraw = 0;
   const frame = (now: number): void => {
@@ -145,6 +146,7 @@ async function main(): Promise<void> {
     prevUpd = w1 - w0; prevDraw = performance.now() - w1;
     // 預熱：只在標題、準備中、結算這些不用打的畫面做；準備中那一關優先、每格多花一點時間
     const sc = game.screen;
+    if (home && home.hidden !== (sc !== 'title')) home.hidden = sc !== 'title';
     if (sc === 'play' && game.world) { loader.playTick(game.world); loader.warmStep(ctx, 1, undefined, 2e5); }   // 魔王圖照進度載、每格預熱一點點
     else if (sc === 'loading') loader.warmStep(ctx, 12, game.stage ?? undefined, 4e6);
     else if (sc === 'title' || sc === 'result' || sc === 'ending' || sc === 'gameover') loader.warmStep(ctx, 4, sc === 'title' ? STAGES[game.pickStage] : undefined, 6e5);
